@@ -1,4 +1,4 @@
-"""Lab 2 - a REST service that manages university courses."""
+"""Lab 2 - a REST service that manages university courses and enrollments."""
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
@@ -13,8 +13,14 @@ class Course(BaseModel):
     capacity: int = Field(ge=1, examples=[40])
 
 
+class EnrollmentRequest(BaseModel):
+    """Request body for enrolling a student in a course."""
+    student_id: str = Field(min_length=3, examples=["120201234"])
+
+
 # The resources live in the memory of this process (for now).
 courses: dict[str, Course] = {}
+enrollments: dict[str, list[str]] = {}
 
 
 @app.get("/courses")
@@ -34,6 +40,7 @@ def create_course(course: Course) -> Course:
     if course.code in courses:
         raise HTTPException(status_code=409, detail=f"Course {course.code} already exists")
     courses[course.code] = course
+    enrollments[course.code] = []
     return course
 
 
@@ -42,6 +49,7 @@ def replace_course(code: str, course: Course) -> Course:
     if course.code != code:
         raise HTTPException(status_code=400, detail="The code in the URL and in the body differ")
     courses[code] = course          # create it, or replace it completely
+    enrollments.setdefault(code, [])
     return course
 
 
@@ -50,4 +58,38 @@ def delete_course(code: str) -> Response:
     if code not in courses:
         raise HTTPException(status_code=404, detail=f"Course {code} not found")
     del courses[code]
+    enrollments.pop(code, None)
+    return Response(status_code=204)
+
+
+# --- Challenge: Enrollments ---
+
+@app.post("/courses/{code}/enrollments", status_code=201)
+def enroll_student(code: str, req: EnrollmentRequest):
+    if code not in courses:
+        raise HTTPException(status_code=404, detail=f"Course {code} not found")
+    enrolled = enrollments.setdefault(code, [])
+    if req.student_id in enrolled:
+        raise HTTPException(status_code=409, detail=f"Student {req.student_id} is already enrolled")
+    if len(enrolled) >= courses[code].capacity:
+        raise HTTPException(status_code=409, detail=f"Course {code} is full")
+    enrolled.append(req.student_id)
+    return {"course": code, "student_id": req.student_id}
+
+
+@app.get("/courses/{code}/enrollments")
+def list_enrollments(code: str) -> list[str]:
+    if code not in courses:
+        raise HTTPException(status_code=404, detail=f"Course {code} not found")
+    return enrollments.get(code, [])
+
+
+@app.delete("/courses/{code}/enrollments/{student_id}", status_code=204)
+def drop_student(code: str, student_id: str) -> Response:
+    if code not in courses:
+        raise HTTPException(status_code=404, detail=f"Course {code} not found")
+    enrolled = enrollments.get(code, [])
+    if student_id not in enrolled:
+        raise HTTPException(status_code=404, detail=f"Student {student_id} is not enrolled")
+    enrolled.remove(student_id)
     return Response(status_code=204)
