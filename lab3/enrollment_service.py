@@ -1,4 +1,5 @@
 """Lab 3 - Enrollment Service: a second service that calls the Courses Service over HTTP."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 
 import httpx
@@ -36,6 +37,16 @@ def fetch_course(code: str) -> dict:
     return reply.json()
 
 
+def fetch_course_or_fallback(code: str) -> dict:
+    """Return course details, or mark it unavailable on 503/504."""
+    try:
+        return fetch_course(code)
+    except HTTPException as exc:
+        if exc.status_code in (503, 504):
+            return {"code": code, "available": False}
+        raise
+
+
 @app.get("/config")
 def config():
     return {"courses_url": COURSES_URL, "timeout_seconds": TIMEOUT}
@@ -57,5 +68,7 @@ def enroll(request: EnrollmentRequest):
 @app.get("/students/{student_id}/schedule")
 def schedule(student_id: str):
     codes = sorted(enrollments.get(student_id, set()))
-    courses = [fetch_course(code) for code in codes]   # one call after another
-    return {"student_id": student_id, "courses": courses}
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        courses = list(pool.map(fetch_course_or_fallback, codes))
+    partial = any(course.get("available") is False for course in courses)
+    return {"student_id": student_id, "partial": partial, "courses": courses}
