@@ -1,9 +1,10 @@
 """Lab 3 - Enrollment Service: a second service that calls the Courses Service over HTTP.
 Lab 4 - validation, one error format, JSON logs, request ids, and 502 for upstream failures.
-Lab 5 - Idempotency-Key on POST /enrollments, and a switch that "loses" the first reply."""
+Lab 5 - Idempotency-Key with TTL, in-progress lock, and LOSE_FIRST_REPLY."""
 import asyncio
 import hashlib
 import os
+import threading
 import time
 
 import httpx
@@ -14,16 +15,17 @@ from observability import request_id, setup
 
 COURSES_URL = os.getenv("COURSES_URL", "http://127.0.0.1:8001")
 TIMEOUT = float(os.getenv("COURSES_TIMEOUT", "2.0"))
-LOSE_FIRST_REPLY = os.getenv("LOSE_FIRST_REPLY") == "1"  # Lab 5: simulate a lost reply
+LOSE_FIRST_REPLY = os.getenv("LOSE_FIRST_REPLY") == "1"
+IDEMPOTENCY_TTL = float(os.getenv("IDEMPOTENCY_TTL", "86400"))
 
 app = FastAPI(title="Enrollment Service")
 seen_request_ids: set[str] = set()
+keys_lock = threading.Lock()
 
 
 @app.middleware("http")
 async def lose_first_reply(request: Request, call_next):
-    """Do the work, then hold the reply of the FIRST attempt of each request for 3 s,
-    so the client times out although the enrollment was saved: a lost reply."""
+    """Do the work, then hold the reply of the FIRST attempt of each request for 3 s."""
     response = await call_next(request)
     rid = request.headers.get("X-Request-ID")
     if LOSE_FIRST_REPLY and request.method == "POST" and rid and rid not in seen_request_ids:
@@ -41,12 +43,11 @@ class EnrollmentRequest(BaseModel):
     course_code: str = Field(pattern=r"^[A-Z]{4}\d{4}$", examples=["BSWE4321"])
 
 
-enrollments: dict[str, set[str]] = {}       # student_id -> course codes
-saved_replies: dict[str, dict] = {}         # Idempotency-Key -> what we answered the first time
+enrollments: dict[str, set[str]] = {}
+saved_replies: dict[str, dict] = {}
 
 
 def fetch_course(code: str) -> dict:
-    """Ask the Courses Service for one course, and turn its failures into clear errors."""
     start = time.perf_counter()
     try:
         reply = courses_api.get(f"/courses/{code}", headers={"X-Request-ID": request_id()})
@@ -70,7 +71,12 @@ def fetch_course(code: str) -> dict:
 
 @app.get("/config")
 def config():
-    return {"courses_url": COURSES_URL, "timeout_seconds": TIMEOUT, "lose_first_reply": LOSE_FIRST_REPLY}
+    return {
+        "courses_url": COURSES_URL,
+        "timeout_seconds": TIMEOUT,
+        "lose_first_reply": LOSE_FIRST_REPLY,
+        "idempotency_ttl_seconds": IDEMPOTENCY_TTL,
+    }
 
 
 @app.post("/enrollments", status_code=201)
@@ -79,32 +85,52 @@ def enroll(
     response: Response,
     idempotency_key: str | None = Header(default=None, min_length=8, max_length=64),
 ):
-    # The same key must always come with the same request body.
     fingerprint = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
-    if idempotency_key and idempotency_key in saved_replies:
-        saved = saved_replies[idempotency_key]
-        if saved["fingerprint"] != fingerprint:
-            raise HTTPException(422, "This Idempotency-Key was already used for a different request")
-        log.info("idempotent replay", extra={"fields": {"key": idempotency_key}})
-        response.headers["Idempotent-Replayed"] = "true"
-        return saved["body"]       # the same answer as the first time; no new work
 
-    course = fetch_course(request.course_code)
-    taken = sum(request.course_code in codes for codes in enrollments.values())
-    if taken >= course["capacity"]:
-        raise HTTPException(409, "The course is full")
-    codes = enrollments.setdefault(request.student_id, set())
-    if request.course_code in codes:
-        raise HTTPException(409, "The student is already enrolled")
-    codes.add(request.course_code)
-    body = {"student_id": request.student_id, "course": course}
-    if idempotency_key:            # only successful results are saved
-        saved_replies[idempotency_key] = {"fingerprint": fingerprint, "body": body}
-    log.info(
-        "student enrolled",
-        extra={"fields": {"student_id": request.student_id, "code": request.course_code, "key": idempotency_key}},
-    )
-    return body
+    if idempotency_key:
+        with keys_lock:
+            if idempotency_key in saved_replies:
+                saved = saved_replies[idempotency_key]
+                if saved.get("in_progress"):
+                    raise HTTPException(409, "A request with this Idempotency-Key is still in progress")
+                if time.time() - saved["saved_at"] > IDEMPOTENCY_TTL:
+                    del saved_replies[idempotency_key]
+                else:
+                    if saved["fingerprint"] != fingerprint:
+                        raise HTTPException(422, "This Idempotency-Key was already used for a different request")
+                    log.info("idempotent replay", extra={"fields": {"key": idempotency_key}})
+                    response.headers["Idempotent-Replayed"] = "true"
+                    return saved["body"]
+            saved_replies[idempotency_key] = {"in_progress": True}
+
+    try:
+        course = fetch_course(request.course_code)
+        with keys_lock:
+            taken = sum(request.course_code in codes for codes in enrollments.values())
+            if taken >= course["capacity"]:
+                raise HTTPException(409, "The course is full")
+            codes = enrollments.setdefault(request.student_id, set())
+            if request.course_code in codes:
+                raise HTTPException(409, "The student is already enrolled")
+            codes.add(request.course_code)
+            body = {"student_id": request.student_id, "course": course}
+            if idempotency_key:
+                saved_replies[idempotency_key] = {
+                    "in_progress": False,
+                    "fingerprint": fingerprint,
+                    "body": body,
+                    "saved_at": time.time(),
+                }
+        log.info(
+            "student enrolled",
+            extra={"fields": {"student_id": request.student_id, "code": request.course_code, "key": idempotency_key}},
+        )
+        return body
+    except Exception:
+        if idempotency_key:
+            with keys_lock:
+                saved_replies.pop(idempotency_key, None)
+        raise
 
 
 @app.get("/students/{student_id}/schedule")

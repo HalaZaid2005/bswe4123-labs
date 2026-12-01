@@ -1,21 +1,14 @@
-"""Lab 5 - uni: a command-line client for the university services.
-
-Examples:
-    python uni.py add-course BSWE4321 "Distributed Software Systems" 2 40
-    python uni.py courses
-    python uni.py enroll 120201234 BSWE4321
-    python uni.py schedule 120201234
-    python uni.py enroll-batch batch.csv
-Run  python uni.py -h  to see every command and option.
-"""
+"""Lab 5 - uni: a command-line client for the university services."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import hashlib
 import json
 import os
 import sys
+import threading
 import time
 import uuid
-from datetime import datetime
 
 import httpx
 
@@ -24,10 +17,10 @@ ENROLL_URL = os.getenv("UNI_ENROLL_URL", "http://127.0.0.1:8002")
 TIMEOUT = float(os.getenv("UNI_TIMEOUT", "2.0"))
 RETRIES = int(os.getenv("UNI_RETRIES", "3"))
 LOG_FILE = os.getenv("UNI_LOG_FILE", "client.log")
+log_lock = threading.Lock()
 
 
 def log(level: str, message: str, rid: str, **fields):
-    """Write one JSON line to the client's log file, in the same format as the services."""
     entry = {
         "time": datetime.now().isoformat(timespec="milliseconds"),
         "level": level,
@@ -36,8 +29,9 @@ def log(level: str, message: str, rid: str, **fields):
         "message": message,
         **fields,
     }
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with log_lock:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def call(
@@ -47,8 +41,7 @@ def call(
     key: str | None = None,
     force_retry: bool = False,
 ) -> tuple[httpx.Response | None, str]:
-    """Send one operation. Retry only when repeating it is safe. Returns (reply or None, request id)."""
-    rid = uuid.uuid4().hex[:12]       # one id for the operation, the same on every attempt
+    rid = uuid.uuid4().hex[:12]
     headers = {"X-Request-ID": rid}
     if key:
         headers["Idempotency-Key"] = key
@@ -60,7 +53,7 @@ def call(
     for attempt in range(1, attempts + 1):
         try:
             reply = httpx.request(method, url, json=body, headers=headers, timeout=TIMEOUT)
-            if reply.status_code < 500:    # a definite answer: success, or 4xx
+            if reply.status_code < 500:
                 log(
                     "INFO",
                     "request",
@@ -80,7 +73,7 @@ def call(
             reason = "cannot connect"
         log("WARNING", "attempt failed", rid, attempt=attempt, reason=reason)
         if attempt < attempts:
-            time.sleep(0.5 * 2 ** (attempt - 1))    # 0.5 s, 1 s, 2 s ...
+            time.sleep(0.5 * 2 ** (attempt - 1))
     log(
         "ERROR",
         "operation failed",
@@ -94,7 +87,6 @@ def call(
 
 
 def show(reply: httpx.Response | None, rid: str, ok_text: str) -> bool:
-    """Print a one-line result for a person. Return True on success."""
     if reply is None:
         print(f"? no answer: the outcome is UNKNOWN. Check before trying again.  [request {rid}]")
         return False
@@ -123,7 +115,7 @@ def cmd_add_course(args):
 
 
 def cmd_enroll(args):
-    key = None if args.no_key else (args.key or uuid.uuid4().hex)   # a new key for each command
+    key = None if args.no_key else (args.key or uuid.uuid4().hex)
     body = {"student_id": args.student, "course_code": args.code}
     reply, rid = call("POST", f"{ENROLL_URL}/enrollments", body, key=key, force_retry=args.force_retry)
     return show(reply, rid, f"{args.student} enrolled in {args.code}")
@@ -137,27 +129,32 @@ def cmd_schedule(args):
 
 
 def cmd_enroll_batch(args):
-    """Enroll every 'student_id,course_code' line of a file. Safe to run again after a crash."""
+    """Enroll every 'student_id,course_code' line of a file, optionally in parallel."""
     with open(args.file, encoding="utf-8") as f:
         lines = [line.strip() for line in f if line.strip() and not line.startswith("#")]
-    results = {"ok": 0, "replayed": 0, "rejected": 0, "unknown": 0}
-    start = time.perf_counter()
-    for n, line in enumerate(lines, 1):
+
+    def one(item):
+        n, line = item
         student, code = [part.strip() for part in line.split(",")]
-        # The key depends only on the file and the line, so a second run sends the SAME key.
         key = None if args.no_key else hashlib.sha256(f"{args.file}:{line}".encode()).hexdigest()[:32]
         reply, rid = call("POST", f"{ENROLL_URL}/enrollments", {"student_id": student, "course_code": code}, key=key)
-        if reply is None:
-            results["unknown"] += 1
-        elif reply.headers.get("Idempotent-Replayed"):
-            results["replayed"] += 1
-        elif reply.status_code < 300:
-            results["ok"] += 1
-        else:
-            results["rejected"] += 1
-        status = reply.status_code if reply is not None else "???"
-        print(f"[{n:>3}/{len(lines)}] {student} {code} -> {status}", flush=True)
-    print(f"\n{results}  in {time.perf_counter() - start:.1f} s")
+        return n, student, code, reply
+
+    results = {"ok": 0, "replayed": 0, "rejected": 0, "unknown": 0}
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for n, student, code, reply in pool.map(one, enumerate(lines, 1)):
+            if reply is None:
+                results["unknown"] += 1
+            elif reply.headers.get("Idempotent-Replayed"):
+                results["replayed"] += 1
+            elif reply.status_code < 300:
+                results["ok"] += 1
+            else:
+                results["rejected"] += 1
+            status = reply.status_code if reply is not None else "???"
+            print(f"[{n:>3}/{len(lines)}] {student} {code} -> {status}", flush=True)
+    print(f"\n{results}  in {time.perf_counter() - start:.1f} s (workers={args.workers})")
 
 
 parser = argparse.ArgumentParser(prog="uni", description="Client for the university services")
@@ -167,15 +164,11 @@ p = sub.add_parser("courses", help="list all courses")
 p.set_defaults(func=cmd_courses)
 
 p = sub.add_parser("add-course", help="create or replace a course")
-p.add_argument("code")
-p.add_argument("title")
-p.add_argument("credits", type=int)
-p.add_argument("capacity", type=int)
+p.add_argument("code"); p.add_argument("title"); p.add_argument("credits", type=int); p.add_argument("capacity", type=int)
 p.set_defaults(func=cmd_add_course)
 
 p = sub.add_parser("enroll", help="enroll a student in a course")
-p.add_argument("student")
-p.add_argument("code")
+p.add_argument("student"); p.add_argument("code")
 p.add_argument("--no-key", action="store_true", help="send no Idempotency-Key")
 p.add_argument("--key", help="use this Idempotency-Key instead of a new one")
 p.add_argument("--force-retry", action="store_true", help="retry even without a key (unsafe!)")
@@ -186,8 +179,8 @@ p.add_argument("student")
 p.set_defaults(func=cmd_schedule)
 
 p = sub.add_parser("enroll-batch", help="enroll every 'student,course' line of a CSV file")
-p.add_argument("file")
-p.add_argument("--no-key", action="store_true")
+p.add_argument("file"); p.add_argument("--no-key", action="store_true")
+p.add_argument("--workers", type=int, default=1, help="number of parallel workers")
 p.set_defaults(func=cmd_enroll_batch)
 
 if __name__ == "__main__":
