@@ -1,7 +1,8 @@
 """Lab 3 - Enrollment Service: a second service that calls the Courses Service over HTTP.
-Lab 4 - stricter validation, one error format, JSON logs, and the request id passed on to
-the Courses Service."""
+Lab 4 - validation, one error format, JSON logs, request_id, 502 handling, slow warnings,
+and context propagation in ThreadPoolExecutor."""
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import os
 import time
 
@@ -13,6 +14,7 @@ from observability import request_id, setup
 
 COURSES_URL = os.getenv("COURSES_URL", "http://127.0.0.1:8001")
 TIMEOUT = float(os.getenv("COURSES_TIMEOUT", "2.0"))
+SLOW_MS = float(os.getenv("SLOW_MS", "500"))
 
 app = FastAPI(title="Enrollment Service")
 log = setup(app, "enrollment")
@@ -38,25 +40,33 @@ def fetch_course(code: str) -> dict:
     except httpx.ConnectError:
         log.error("courses service unreachable", extra={"fields": {"code": code, "url": COURSES_URL}})
         raise HTTPException(503, "The Courses Service is unavailable")
+
+    duration_ms = round((time.perf_counter() - start) * 1000, 1)
     log.info(
         "called courses service",
-        extra={
-            "fields": {
-                "code": code,
-                "status": reply.status_code,
-                "duration_ms": round((time.perf_counter() - start) * 1000, 1),
-            }
-        },
+        extra={"fields": {"code": code, "status": reply.status_code, "duration_ms": duration_ms}},
     )
+    if duration_ms > SLOW_MS:
+        log.warning(
+            "slow call to courses service",
+            extra={"fields": {"code": code, "duration_ms": duration_ms, "slow_ms": SLOW_MS}},
+        )
+
     if reply.status_code == 404:
         raise HTTPException(404, f"Course {code} not found")
+    if reply.status_code >= 500:
+        log.error(
+            "courses service returned error",
+            extra={"fields": {"code": code, "status": reply.status_code}},
+        )
+        raise HTTPException(502, "The Courses Service failed to answer correctly")
     reply.raise_for_status()
     return reply.json()
 
 
 @app.get("/config")
 def config():
-    return {"courses_url": COURSES_URL, "timeout_seconds": TIMEOUT}
+    return {"courses_url": COURSES_URL, "timeout_seconds": TIMEOUT, "slow_ms": SLOW_MS}
 
 
 @app.post("/enrollments", status_code=201)
@@ -78,5 +88,6 @@ def enroll(request: EnrollmentRequest):
 def schedule(student_id: str):
     codes = sorted(enrollments.get(student_id, set()))
     with ThreadPoolExecutor(max_workers=10) as pool:
-        courses = list(pool.map(fetch_course, codes))
-    return {"student_id": student_id, "courses": courses}
+        futures = [pool.submit(contextvars.copy_context().run, fetch_course, code) for code in codes]
+        courses = [f.result() for f in futures]
+    return {"student_id": student_id, "courses": courses} 
