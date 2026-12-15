@@ -1,4 +1,4 @@
-"""Lab 6 - Notification worker: sends a (simulated) email for every enrollment event."""
+"""Lab 6 - Idempotent Notification worker with sent_ids tracking."""
 from datetime import datetime
 import json
 import os
@@ -14,11 +14,24 @@ FAIL_RATE = float(os.getenv("NOTIFY_FAIL_RATE", "0"))
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 CRASH_AFTER = int(os.getenv("CRASH_AFTER_SEND", "0"))
 OUTBOX = "outbox.log"
+SENT_IDS_FILE = "sent_ids.txt"
 sent_count = 0
 
 
+def load_sent_ids() -> set[str]:
+    if not os.path.exists(SENT_IDS_FILE):
+        return set()
+    with open(SENT_IDS_FILE, "r", encoding="utf-8") as f:
+        return set(line.strip() for line in f if line.strip())
+
+
+def record_sent_id(mid: str) -> None:
+    with open(SENT_IDS_FILE, "a", encoding="utf-8") as f:
+        f.write(mid + "\n")
+
+
 class TemporaryError(Exception):
-    """The mail server did not answer this time; trying again later may work."""
+    pass
 
 
 def say(text: str) -> None:
@@ -35,6 +48,7 @@ def send_email(event: dict) -> None:
             f"{datetime.now():%H:%M:%S} {WORKER} {event['message_id']} "
             f"to {event['student_id']}: enrolled in {event['course_code']}\n"
         )
+    record_sent_id(event["message_id"])
     sent_count += 1
     if sent_count == CRASH_AFTER:
         say("CRASH after sending, before the ack")
@@ -49,6 +63,13 @@ def handle(ch, method, props, body):
     except (ValueError, KeyError, TypeError):
         say(f"POISON message, moved to {QUEUE}.dead: {body[:60]!r}")
         ch.basic_nack(method.delivery_tag, requeue=False)
+        return
+
+    # فحص منع التكرار
+    sent_ids = load_sent_ids()
+    if event["message_id"] in sent_ids:
+        say(f"SKIPPING already sent email for {event['message_id'][:8]}")
+        ch.basic_ack(method.delivery_tag)
         return
 
     try:
