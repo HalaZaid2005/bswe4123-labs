@@ -70,7 +70,17 @@ def handle(ch, method, props, body):
 
 
 if __name__ == "__main__":
-    conn = connect()
+    # Retry connection with backoff if broker is not ready
+    conn = None
+    wait_s = 1
+    while not conn:
+        try:
+            conn = connect()
+        except Exception:
+            say(f"cannot connect to RabbitMQ, retrying in {wait_s}s...")
+            time.sleep(wait_s)
+            wait_s = min(wait_s * 2, 30)
+
     ch = conn.channel()
     declare(ch, QUEUE, BINDING)
     ch.basic_qos(prefetch_count=1)
