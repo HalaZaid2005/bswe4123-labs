@@ -1,4 +1,4 @@
-"""Lab 8 - Enrollment Service: shared state in Redis and optional distributed lock."""
+"""Lab 8 - Enrollment Service: shared state in Redis, distributed locks, and atomic operations."""
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import hashlib
@@ -21,6 +21,27 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 USE_LOCK = os.getenv("USE_LOCK", "0") == "1"
 LOCK_TTL_MS = int(os.getenv("LOCK_TTL_MS", "5000"))
 WORK_DELAY = float(os.getenv("WORK_DELAY", "0.2"))
+SEAT_MODE = os.getenv("SEAT_MODE", "normal")  # "normal" or "atomic"
+
+# كود Lua الذري لتنفيذ الفحص والحجز في خطوة ذرية واحدة داخل Redis بدون قفل
+LUA_ATOMIC_TAKE_SEAT = """
+local student_id = ARGV[1]
+local code = ARGV[2]
+local capacity = tonumber(ARGV[3])
+
+if redis.call('sismember', 'student:' .. student_id .. ':courses', code) == 1 then
+    return -1
+end
+
+local taken = redis.call('scard', 'course:' .. code .. ':students')
+if taken >= capacity then
+    return -2
+end
+
+redis.call('sadd', 'course:' .. code .. ':students', student_id)
+redis.call('sadd', 'student:' .. student_id .. ':courses', code)
+return 1
+"""
 
 app = FastAPI(title="Enrollment Service")
 
@@ -94,6 +115,7 @@ def config():
         "use_lock": USE_LOCK,
         "lock_ttl_ms": LOCK_TTL_MS,
         "work_delay": WORK_DELAY,
+        "seat_mode": SEAT_MODE,
     }
 
 
@@ -127,7 +149,15 @@ def enroll(
         return saved["body"]
 
     course = fetch_course(request.course_code)
-    if USE_LOCK:
+
+    # حجز المقعد: إما بالطريقة الذرية أو بالقفل أو بالطريقة العادية
+    if SEAT_MODE == "atomic":
+        res = r.eval(LUA_ATOMIC_TAKE_SEAT, 0, request.student_id, request.course_code, course["capacity"])
+        if res == -1:
+            raise HTTPException(409, "The student is already enrolled")
+        if res == -2:
+            raise HTTPException(409, "The course is full")
+    elif USE_LOCK:
         lock = RedisLock(r, f"seat:{request.course_code}", ttl_ms=LOCK_TTL_MS)
         try:
             with lock:
