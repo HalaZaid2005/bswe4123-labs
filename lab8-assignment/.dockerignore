@@ -1,0 +1,7 @@
+__pycache__/
+*.log
+*.csv
+.venv/
+.git/
+sent_ids.txt
+timetable.json
